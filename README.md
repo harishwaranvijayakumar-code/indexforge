@@ -17,14 +17,16 @@
 
 Because PostgreSQL and OpenSearch do not share a distributed atomic transaction, naive dual writes create silent divergence whenever the application crashes or OpenSearch rejects a request post-commit:
 
-```text
-Naive Dual Write (Unsafe)                 Transactional Outbox (IndexForge)
-─────────────────────────                 ─────────────────────────────────
-1. COMMIT PostgreSQL   ──► [OK]           1. BEGIN TX
-2. Index OpenSearch    ──► [FAIL]            ├── Write Document
-                                             ├── Write OutboxEvent
-Result: Silent index drift;               2. COMMIT TX (Atomic intent)
-        document is unsearchable.         3. Async Worker ──► OpenSearch (Retryable)
+```mermaid
+flowchart TD
+    subgraph Naive["Naive Dual Write (Unsafe)"]
+        N_PG["1. COMMIT PostgreSQL → OK"] --> N_OS["2. Index OpenSearch → FAIL<br/>(Silent index drift; unsearchable)"]
+    end
+
+    subgraph Outbox["Transactional Outbox (IndexForge)"]
+        O_TX["1. Single PostgreSQL TX<br/>(Write Document + OutboxEvent)"] --> O_Commit["2. COMMIT TX<br/>(Atomic durable intent)"]
+        O_Commit --> O_Worker["3. Async Worker → OpenSearch<br/>(Claim-fenced & retryable)"]
+    end
 ```
 
 IndexForge addresses three coupled infrastructure failure modes:
@@ -38,25 +40,16 @@ IndexForge addresses three coupled infrastructure failure modes:
 
 ### Ingestion, Outbox, and Alias Topology
 
-```text
-  ┌──────────────────────────┐       ┌──────────────────────────────────────────┐
-  │     Django Dashboard     │──────►│              PostgreSQL 17               │
-  │      & REST APIs         │       │  Collection │ Document │ Outbox │ Crawl  │
-  └────────────┬─────────────┘       └───────┬──────────────────────────┬───────┘
-               │                             │ (Poll & Claim)           │ (Poll & Claim)
-               ▼                             ▼                          ▼
-  ┌──────────────────────────┐       ┌───────────────┐          ┌───────────────┐
-  │    Search Query API      │       │ Outbox Worker │          │ Crawl Worker  │
-  │     (/api/search/)       │       │ (Claim-Fenced)│          │ (SSRF-Safe)   │
-  └────────────┬─────────────┘       └───────┬───────┘          └───────┬───────┘
-               │                             │ (Bulk Upsert)            │ (Persist Docs)
-               ▼                             ▼                          │
-  ┌──────────────────────────────────────────────────┐                  │
-  │                  OpenSearch 3.9                  │◄─────────────────┘
-  │   Alias: [indexforge-documents]                  │
-  │     ├──► Active:    indexforge-documents-v1      │
-  │     └──► Candidate: indexforge-documents-v2      │
-  └──────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    UI["Django Dashboard & REST APIs"] --> PG[("PostgreSQL 17<br/>Collection · Document · Outbox · Crawl")]
+    SearchAPI["Search Query API<br/>(/api/search/)"] --> Alias["OpenSearch 3.9 Alias<br/>(indexforge-documents)"]
+    PG <--> OutboxW["Outbox Worker<br/>(Claim-Fenced)"]
+    PG <--> CrawlW["Crawl Worker<br/>(SSRF-Safe)"]
+    CrawlW --> PG
+    OutboxW --> Alias
+    Alias --> V1[("Active: indexforge-documents-v1")]
+    Alias -.-> V2[("Candidate: indexforge-documents-v2")]
 ```
 
 ### Core Persistence Schema
